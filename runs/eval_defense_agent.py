@@ -38,6 +38,57 @@ from victims.unk_fix_wrapper import UNK_TEXT
 
 # Macabeu imports
 from agent.defense_selector import RLDefenseSelector
+from agent import checkpoint as ckpt
+
+
+def run_chunked_eval(attack_eval, attacker, victim, scorer, dataset,
+                     ckpt_path, ckpt_meta, chunk_size, stop_after=None):
+    """Resumable equivalent of ``attack_eval.eval(dataset, visualize=True)``.
+
+    Runs the dataset in consecutive chunks through the same AttackEval (so the
+    per-instance processing, including the extra victim calls made by
+    ``visualize=True``, is identical), and checkpoints after each chunk.
+    Returns (avg_victim_queries, attack_time) aggregated over the whole run;
+    OpenAttack's average is sum/count over instances, so the chunked average
+    is the instance-weighted mean of chunk averages.
+    """
+    start, q_sum, n_inst, elapsed_before = 0, 0.0, 0, 0.0
+    rng_roots = {'victim': victim, 'attacker': attacker}
+
+    if ckpt_path.exists():
+        st = ckpt.load(ckpt_path)
+        ckpt.check_meta(st['meta'], ckpt_meta, ckpt_path)
+        start, q_sum, n_inst, elapsed_before = st['next'], st['q_sum'], st['n_inst'], st['elapsed']
+        ckpt.restore_scorer(scorer, st['pairs'])
+        victim.action_counts[:] = st['action_counts']
+        n_rng = ckpt.restore_object_rng_states(rng_roots, st['rng_objects'])
+        ckpt.set_global_rng_state(st['rng_global'])
+        print(f"  RESUMED from {ckpt_path}: {start}/{len(dataset)} examples done, "
+              f"{elapsed_before:.0f}s of attack time so far, {n_rng} private RNGs restored",
+              flush=True)
+
+    t0 = time.time()
+    for a in range(start, len(dataset), chunk_size):
+        b = min(a + chunk_size, len(dataset))
+        with no_ssl_verify():
+            s = attack_eval.eval(dataset.select(range(a, b)), visualize=True, progress_bar=False)
+        n_c = s['Total Attacked Instances']
+        q_sum += s['Avg. Victim Model Queries'] * n_c
+        n_inst += n_c
+        ckpt.save(ckpt_path, {
+            'meta': ckpt_meta, 'next': b, 'q_sum': q_sum, 'n_inst': n_inst,
+            'elapsed': elapsed_before + time.time() - t0,
+            'pairs': ckpt.scorer_pairs(scorer),
+            'action_counts': victim.action_counts.copy(),
+            'rng_objects': ckpt.object_rng_states(rng_roots),
+            'rng_global': ckpt.global_rng_state(),
+        })
+        print(f"  [checkpoint] {b}/{len(dataset)} examples", flush=True)
+        if stop_after is not None and b >= stop_after and b < len(dataset):
+            print(f"  [test] --stop_after {stop_after}: exiting after checkpoint at {b}", flush=True)
+            os._exit(3)
+
+    return q_sum / max(n_inst, 1), elapsed_before + time.time() - t0
 
 
 ATTACKERS = ['DeepWordBug', 'BERTattack', 'PWWS', 'Genetic']
@@ -82,6 +133,12 @@ def main():
     parser.add_argument('--attackers', nargs='+', default=ATTACKERS)
     parser.add_argument('--semantic_scorer', type=str, default='BERTscore',
                         choices=['BERTscore', 'BLEURT'])
+    parser.add_argument('--checkpoint_dir', type=str, default=None,
+                        help='Run in resumable chunks, saving state here.')
+    parser.add_argument('--chunk_size', type=int, default=5,
+                        help='Examples per checkpoint when --checkpoint_dir is set.')
+    # Testing only: simulate a kill after N examples.
+    parser.add_argument('--stop_after', type=int, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     task = args.task
@@ -145,10 +202,25 @@ def main():
             metrics=[scorer]
         )
 
-        start = time.time()
-        with no_ssl_verify():
-            summary = attack_eval.eval(dataset, visualize=True, progress_bar=False)
-        attack_time = time.time() - start
+        ckpt_path = None
+        if args.checkpoint_dir:
+            ckpt_path = pathlib.Path(args.checkpoint_dir) / (
+                f"offline_{task}_{args.victim_model}_{attack_name}.pt")
+            ckpt_meta = {
+                'script': 'eval_defense_agent', 'task': task, 'victim': args.victim_model,
+                'attack': attack_name, 'policy': args.policy_path,
+                'semantic_scorer': args.semantic_scorer, 'dataset_len': len(dataset),
+                'chunk_size': args.chunk_size,
+            }
+            avg_q, attack_time = run_chunked_eval(
+                attack_eval, attacker, victim, scorer, dataset,
+                ckpt_path, ckpt_meta, args.chunk_size, stop_after=args.stop_after)
+            summary = {'Avg. Victim Model Queries': avg_q}
+        else:
+            start = time.time()
+            with no_ssl_verify():
+                summary = attack_eval.eval(dataset, visualize=True, progress_bar=False)
+            attack_time = time.time() - start
 
         # Compute scores
         start = time.time()
@@ -202,6 +274,8 @@ def main():
             f.write(f"\n# Defense Action Distribution\n")
             for name, stats in action_stats.items():
                 f.write(f"{name}: {stats['count']} ({stats['pct']:.1f}%)\n")
+        if ckpt_path is not None:
+            ckpt.mark_done(ckpt_path)
 
         # Cleanup
         del attacker

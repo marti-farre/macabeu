@@ -26,3 +26,7 @@ Thumbs.db
 # Env
 venv/
 .env
+
+# ACL 2027 work
+checkpoints/
+*.pre_v2

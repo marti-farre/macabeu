@@ -38,6 +38,7 @@ from victims.unk_fix_wrapper import UNK_TEXT
 
 # Macabeu imports
 from agent.online_selector import OnlineRLDefenseSelector
+from agent import checkpoint as ckpt
 
 
 ATTACKERS = ['DeepWordBug', 'BERTattack', 'PWWS', 'Genetic']
@@ -70,8 +71,15 @@ def load_victim(victim_model, model_path, task, device):
 
 
 def run_online_attack(attacker, online_victim, dataset_list, task, device,
-                      semantic_scorer='BERTscore'):
-    """Run attack with online learning: update agent after each example."""
+                      semantic_scorer='BERTscore',
+                      ckpt_path=None, ckpt_meta=None, ckpt_every_s=120.0,
+                      stop_after=None):
+    """Run attack with online learning: update agent after each example.
+
+    If ``ckpt_path`` is given, the full run state is saved at example
+    boundaries (at most every ``ckpt_every_s`` seconds, and always at the end)
+    and an existing checkpoint is resumed. Without it, behaviour is unchanged.
+    """
 
     scorer = BODEGAScore(device, task, align_sentences=True,
                          semantic_scorer=semantic_scorer)
@@ -79,9 +87,38 @@ def run_online_attack(attacker, online_victim, dataset_list, task, device,
     n_success = 0
     n_total = 0
     total_queries = 0
-    start_time = time.time()
+    start_i = 0
+    elapsed_before = 0.0
+    rng_roots = {'victim': online_victim, 'attacker': attacker}
 
-    for i, inst in enumerate(dataset_list):
+    if ckpt_path is not None and ckpt_path.exists():
+        st = ckpt.load(ckpt_path)
+        ckpt.check_meta(st['meta'], ckpt_meta, ckpt_path)
+        start_i = st['next_i']
+        n_success, n_total, total_queries = st['n_success'], st['n_total'], st['total_queries']
+        elapsed_before = st['elapsed']
+        ckpt.restore_scorer(scorer, st['pairs'])
+        ckpt.restore_online_agent(online_victim, st['agent'])
+        n_rng = ckpt.restore_object_rng_states(rng_roots, st['rng_objects'])
+        ckpt.set_global_rng_state(st['rng_global'])
+        print(f"  RESUMED from {ckpt_path}: {start_i}/{len(dataset_list)} examples done, "
+              f"{elapsed_before:.0f}s of attack time so far, {n_rng} private RNGs restored")
+
+    def save_checkpoint(next_i, elapsed):
+        ckpt.save(ckpt_path, {
+            'meta': ckpt_meta, 'next_i': next_i,
+            'n_success': n_success, 'n_total': n_total, 'total_queries': total_queries,
+            'elapsed': elapsed, 'pairs': ckpt.scorer_pairs(scorer),
+            'agent': ckpt.online_agent_state(online_victim),
+            'rng_objects': ckpt.object_rng_states(rng_roots),
+            'rng_global': ckpt.global_rng_state(),
+        })
+
+    start_time = time.time()
+    last_save = start_time
+
+    for i in range(start_i, len(dataset_list)):
+        inst = dataset_list[i]
         x_orig = inst["x"]
         true_label = inst["y"]
         n_total += 1
@@ -90,57 +127,69 @@ def run_online_attack(attacker, online_victim, dataset_list, task, device,
         orig_pred = online_victim.get_pred([x_orig])[0]
         if orig_pred != true_label:
             # Skip misclassified (consistent with BODEGA eval)
-            continue
-
-        # Run the attack
-        try:
-            goal = OpenAttack.attack_assist.goal.ClassifierGoal(true_label, False)
-            online_victim.set_context(inst, None)
+            pass
+        else:
+            # Run the attack
             try:
-                adv_text = attacker(online_victim, inst)
-                queries = online_victim.context.invoke
-            finally:
-                online_victim.clear_context()
-        except Exception as e:
-            adv_text = None
-            queries = 0
+                goal = OpenAttack.attack_assist.goal.ClassifierGoal(true_label, False)
+                online_victim.set_context(inst, None)
+                try:
+                    adv_text = attacker(online_victim, inst)
+                    queries = online_victim.context.invoke
+                finally:
+                    online_victim.clear_context()
+            except Exception as e:
+                adv_text = None
+                queries = 0
 
-        total_queries += queries
+            total_queries += queries
 
-        if adv_text is not None:
-            # Attack produced an adversarial example
-            final_pred = online_victim.get_pred([adv_text])[0]
-            attack_succeeded = (final_pred != true_label)
+            if adv_text is not None:
+                # Attack produced an adversarial example
+                final_pred = online_victim.get_pred([adv_text])[0]
+                attack_succeeded = (final_pred != true_label)
 
-            if attack_succeeded:
-                n_success += 1
+                if attack_succeeded:
+                    n_success += 1
 
-            # Feed to scorer for BODEGA computation
-            # after_attack expects (input_dict, adversarial_string_or_None)
-            if attack_succeeded:
-                scorer.after_attack({"x": x_orig, "y": true_label}, adv_text)
+                # Feed to scorer for BODEGA computation
+                # after_attack expects (input_dict, adversarial_string_or_None)
+                if attack_succeeded:
+                    scorer.after_attack({"x": x_orig, "y": true_label}, adv_text)
+                else:
+                    scorer.after_attack({"x": x_orig, "y": true_label}, None)
+
+                # ONLINE LEARNING: observe result and update
+                online_victim.observe_result(true_label, final_pred)
             else:
+                # Attack failed to produce adversarial example
                 scorer.after_attack({"x": x_orig, "y": true_label}, None)
 
-            # ONLINE LEARNING: observe result and update
-            online_victim.observe_result(true_label, final_pred)
-        else:
-            # Attack failed to produce adversarial example
-            scorer.after_attack({"x": x_orig, "y": true_label}, None)
+                # Observe success (defense held)
+                online_victim.observe_result(true_label, true_label)
 
-            # Observe success (defense held)
-            online_victim.observe_result(true_label, true_label)
+            if (i + 1) % 50 == 0:
+                elapsed = elapsed_before + time.time() - start_time
+                asr = n_success / max(n_total, 1)
+                avg_reward = np.mean(online_victim.reward_history[-50:]) if online_victim.reward_history else 0
+                print(f"  [{i+1}/{len(dataset_list)}] ASR={asr:.3f} | "
+                      f"eps={online_victim.policy.eps:.3f} | "
+                      f"avg_reward(50)={avg_reward:.3f} | "
+                      f"{elapsed:.0f}s", flush=True)
 
-        if (i + 1) % 50 == 0:
-            elapsed = time.time() - start_time
-            asr = n_success / max(n_total, 1)
-            avg_reward = np.mean(online_victim.reward_history[-50:]) if online_victim.reward_history else 0
-            print(f"  [{i+1}/{len(dataset_list)}] ASR={asr:.3f} | "
-                  f"eps={online_victim.policy.eps:.3f} | "
-                  f"avg_reward(50)={avg_reward:.3f} | "
-                  f"{elapsed:.0f}s")
+        # Example boundary: the only point where the state is consistent.
+        if ckpt_path is not None:
+            now = time.time()
+            last = (i + 1 == len(dataset_list))
+            stopping = (stop_after is not None and i + 1 >= stop_after)
+            if last or stopping or now - last_save >= ckpt_every_s:
+                save_checkpoint(i + 1, elapsed_before + now - start_time)
+                last_save = now
+            if stopping and not last:
+                print(f"  [test] --stop_after {stop_after}: exiting after checkpoint at {i+1}", flush=True)
+                os._exit(3)
 
-    attack_time = time.time() - start_time
+    attack_time = elapsed_before + time.time() - start_time
 
     # Compute BODEGA scores
     score_success, score_semantic, score_character, score_BODEGA = scorer.compute()
@@ -182,6 +231,12 @@ def main():
     parser.add_argument('--reward_mode', type=str, default='hard',
                         choices=['hard', 'soft'],
                         help='hard=±1; soft=±p (winning vote fraction). Only for mv7.')
+    parser.add_argument('--checkpoint_dir', type=str, default=None,
+                        help='Save resumable state here and resume from it if present.')
+    parser.add_argument('--checkpoint_every_s', type=float, default=120.0)
+    # Testing only: restrict the dataset / simulate a kill after N examples.
+    parser.add_argument('--limit', type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--stop_after', type=int, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     task = args.task
@@ -213,6 +268,8 @@ def main():
         dataset = dataset.remove_columns(["text1", "text2"])
     dataset = dataset.remove_columns(["fake"])
     dataset_list = list(dataset)
+    if args.limit is not None:
+        dataset_list = dataset_list[:args.limit]
 
     print(f"Dataset size: {len(dataset_list)}")
 
@@ -239,10 +296,26 @@ def main():
         with no_ssl_verify():
             attacker = create_attacker(attack_name, device)
 
+        ckpt_path = ckpt_meta = None
+        if args.checkpoint_dir:
+            ckpt_path = pathlib.Path(args.checkpoint_dir) / (
+                f"online_{task}_{args.victim_model}_{attack_name}_"
+                f"{args.label_source}_{args.reward_mode}.pt")
+            ckpt_meta = {
+                'script': 'eval_online', 'task': task, 'victim': args.victim_model,
+                'attack': attack_name, 'label_source': args.label_source,
+                'reward_mode': args.reward_mode, 'pretrained': args.pretrained,
+                'lr': args.lr, 'max_eps': args.max_eps, 'min_eps': args.min_eps,
+                'warmup': args.warmup, 'semantic_scorer': args.semantic_scorer,
+                'dataset_len': len(dataset_list),
+            }
+
         with no_ssl_verify():
             res = run_online_attack(
                 attacker, online_victim, dataset_list, task, device,
-                semantic_scorer=args.semantic_scorer
+                semantic_scorer=args.semantic_scorer,
+                ckpt_path=ckpt_path, ckpt_meta=ckpt_meta,
+                ckpt_every_s=args.checkpoint_every_s, stop_after=args.stop_after,
             )
 
         results[attack_name] = res
@@ -300,6 +373,8 @@ def main():
         # Save trained online model
         model_out = output_dir / f"online_model_{task}_{args.victim_model}_{attack_name}.pth"
         online_victim.save(str(model_out))
+        if ckpt_path is not None:
+            ckpt.mark_done(ckpt_path)
 
         del attacker, online_victim
         gc.collect()
