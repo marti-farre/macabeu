@@ -40,7 +40,7 @@ from victims.unk_fix_wrapper import UNK_TEXT
 from agent.online_selector import OnlineRLDefenseSelector
 from agent import checkpoint as ckpt
 from utils.limited_attacker import LimitedAttacker
-from utils.per_example import set_global_seeds, per_example_path, write_per_example
+from utils.per_example import set_global_seeds, per_example_path, write_per_example, subset_indices
 
 
 ATTACKERS = ['DeepWordBug', 'BERTattack', 'PWWS', 'Genetic']
@@ -57,6 +57,13 @@ def create_attacker(attack_name, device):
             return OpenAttack.attackers.PWWSAttacker(token_unk=UNK_TEXT, lang='english', filter_words=filter_words)
         elif attack_name == 'Genetic':
             return OpenAttack.attackers.GeneticAttacker(lang='english', filter_words=filter_words)
+        # ACL-2027 additions (also used by DecisionRobust), same settings as BODEGA runs/attack.py.
+        # TextFooler needs the bodega_atk env (TensorFlow-CPU for the Universal Sentence Encoder).
+        elif attack_name == 'TextFooler':
+            return OpenAttack.attackers.TextFoolerAttacker(token_unk=UNK_TEXT, lang='english',
+                                                           filter_words=filter_words)
+        elif attack_name == 'PSO':
+            return OpenAttack.attackers.PSOAttacker(lang='english', filter_words=filter_words)
         else:
             raise ValueError(f"Unknown attacker: {attack_name}")
 
@@ -140,6 +147,7 @@ def run_online_attack(attacker, online_victim, dataset_list, task, device,
             # BODEGA protocol: attack every example; OpenAttack's attacker call
             # sets the goal to "change the defended victim's original decision"
             # and raises if its own final check fails.
+            online_victim.start_example()
             online_victim.set_context(inst, None)
             try:
                 try:
@@ -273,7 +281,7 @@ def main():
     parser.add_argument('--semantic_scorer', type=str, default='BERTscore',
                         choices=['BERTscore', 'BLEURT'])
     parser.add_argument('--label_source', type=str, default='oracle',
-                        choices=['oracle', 'mv7'],
+                        choices=['oracle', 'mv7', 'scmv3', 'ens'],
                         help='oracle=gold label (unrealistic); mv7=MajorityVote-7 pseudo-label.')
     parser.add_argument('--reward_mode', type=str, default='hard',
                         choices=['hard', 'soft'],
@@ -283,6 +291,10 @@ def main():
     parser.add_argument('--checkpoint_every_s', type=float, default=120.0)
     # v2 protocol (ACL 2027): same rules as the static rows; see BODEGA utils/per_example.py
     parser.add_argument('--protocol', type=str, default='legacy', choices=['legacy', 'v2'])
+    parser.add_argument('--explore_mode', type=str, default='query', choices=['query', 'example'],
+                        help="'example' = one explore/exploit draw per attacked example (v2 only).")
+    parser.add_argument('--split', type=str, default='attack', choices=['attack', 'dev'],
+                        help='dev = model selection for the ACL-2027 variants (never the attack split).')
     parser.add_argument('--max_queries', type=int, default=0,
                         help='Cap victim queries per example (LimitedAttacker); 0 = no cap.')
     parser.add_argument('--seed', type=int, default=None,
@@ -309,7 +321,7 @@ def main():
     print("Loading attack dataset...")
     test_dataset = Dataset.from_generator(
         readfromfile_generator,
-        gen_kwargs={'subset': 'attack', 'dir': data_path,
+        gen_kwargs={'subset': args.split, 'dir': data_path,
                     'pretrained_model': pretrained_model, 'trim_text': True,
                     'with_pairs': with_pairs}
     )
@@ -321,8 +333,9 @@ def main():
         dataset = dataset.remove_columns(["text1", "text2"])
     dataset = dataset.remove_columns(["fake"])
     dataset_list = list(dataset)
-    if args.limit is not None:
-        dataset_list = dataset_list[:args.limit]
+    keep = subset_indices(len(dataset_list), args.split, args.limit)
+    if keep is not None:
+        dataset_list = [dataset_list[k] for k in keep]
 
     print(f"Dataset size: {len(dataset_list)}")
 
@@ -345,6 +358,7 @@ def main():
             pretrained_path=args.pretrained,
             verbose=False,
             label_source=args.label_source,
+            explore_mode=args.explore_mode,
             reward_mode=args.reward_mode,
         )
 
@@ -356,7 +370,9 @@ def main():
         ckpt_path = ckpt_meta = None
         if args.checkpoint_dir:
             v2_tag = '' if args.protocol == 'legacy' else (
-                f"_v2q{args.max_queries}s{args.seed if args.seed is not None else 'x'}")
+                f"_v2q{args.max_queries}s{args.seed if args.seed is not None else 'x'}"
+                + ('' if args.split == 'attack' else f"_{args.split}{len(dataset_list)}")
+                + ('' if args.explore_mode == 'query' else f"_x{args.explore_mode}"))
             ckpt_path = pathlib.Path(args.checkpoint_dir) / (
                 f"online_{task}_{args.victim_model}_{attack_name}_"
                 f"{args.label_source}_{args.reward_mode}{v2_tag}.pt")
@@ -370,7 +386,8 @@ def main():
             }
             if args.protocol != 'legacy':   # legacy checkpoints keep their exact meta
                 ckpt_meta.update({'protocol': args.protocol, 'max_queries': args.max_queries,
-                                  'seed': args.seed})
+                                  'seed': args.seed, 'split': args.split,
+                                  'explore_mode': args.explore_mode})
 
         with no_ssl_verify():
             res = run_online_attack(
@@ -424,6 +441,8 @@ def main():
                 f.write(f"Protocol: {args.protocol}\n")
                 f.write(f"Max queries: {args.max_queries}\n")
                 f.write(f"Seed: {args.seed}\n")
+                f.write(f"Split: {args.split}\n")
+                f.write(f"Explore mode: {args.explore_mode}\n")
             f.write(f"\n# Results\n")
             f.write(f"Subset size: {res['n_total']}\n")
             f.write(f"Success score: {res['success']}\n")
@@ -432,6 +451,9 @@ def main():
             f.write(f"BODEGA score: {res['BODEGA']}\n")
             f.write(f"Queries per example: {res['queries']}\n")
             f.write(f"Total attack time: {res['time']}\n")
+            hits = getattr(online_victim, 'pseudo_hits', [])
+            if args.protocol != 'legacy' and hits:
+                f.write(f"Pseudo-label accuracy: {sum(hits) / len(hits)}\n")
             f.write(f"\n# Defense Action Distribution\n")
             for name, stats in action_stats.items():
                 f.write(f"{name}: {stats['count']} ({stats['pct']:.1f}%)\n")

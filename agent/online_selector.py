@@ -14,6 +14,7 @@ Flow per example:
 Requires BODEGA in PYTHONPATH.
 """
 
+import random
 from typing import List, Optional
 
 import numpy as np
@@ -56,16 +57,28 @@ class OnlineRLDefenseSelector(OpenAttack.Classifier):
         reward_mode: str = 'hard',
         mv_k: int = 7,
         mv_perturb_prob: float = 0.1,
+        explore_mode: str = 'query',
     ):
         # label_source: 'oracle' uses the gold label; 'mv7' derives a pseudo-label
         # from a MajorityVote(k=mv_k) wrapper on the base victim (no gold access).
         # reward_mode: 'hard' → ±1; 'soft' → ±p where p is the winning vote fraction.
-        if label_source not in ('oracle', 'mv7'):
-            raise ValueError(f"label_source must be 'oracle' or 'mv7', got {label_source}")
+        # ACL-2027 candidates (no gold access either; chosen on the dev split):
+        #   'scmv3' - pseudo-label from spellcheck_mv@3 (strongest static defence);
+        #   'ens'   - majority of the 8 action defences' decisions on the final text.
+        if label_source not in ('oracle', 'mv7', 'scmv3', 'ens'):
+            raise ValueError(f"label_source must be oracle|mv7|scmv3|ens, got {label_source}")
         if reward_mode not in ('hard', 'soft'):
             raise ValueError(f"reward_mode must be 'hard' or 'soft', got {reward_mode}")
         self.label_source = label_source
         self.reward_mode = reward_mode
+        # explore_mode: 'query'   - epsilon-greedy at every victim query (original MACABEU);
+        #               'example' - one explore/exploit draw per attacked example: with prob eps a
+        #                           random defence is fixed for the whole example, otherwise greedy.
+        #                           The attacker can no longer sample the weakest defence by re-querying.
+        if explore_mode not in ('query', 'example'):
+            raise ValueError(f"explore_mode must be 'query' or 'example', got {explore_mode}")
+        self.explore_mode = explore_mode
+        self._forced_action = None
 
         self.victim = victim
         self.action_space = action_space or DEFAULT_ACTION_SPACE
@@ -117,6 +130,12 @@ class OnlineRLDefenseSelector(OpenAttack.Classifier):
                 'majority_vote', victim, param=mv_k,
                 seed=seed + 1000, verbose=False)
             self.mv_estimator.perturbation_prob = mv_perturb_prob
+        elif self.label_source == 'scmv3':
+            self.mv_estimator = get_defense(
+                'spellcheck_mv', victim, param=3,
+                seed=seed + 1000, verbose=False)
+        # Diagnostics only (never used in the reward): did the pseudo-label match gold?
+        self.pseudo_hits = []
 
         # Tracking for current example
         self._current_features = None
@@ -140,7 +159,11 @@ class OnlineRLDefenseSelector(OpenAttack.Classifier):
         all_probs = []
         for text in input_:
             features = self.feature_extractor.extract(text)
-            action = self.policy.select_action(features, greedy=False)
+            if self.explore_mode == 'example':
+                action = (self._forced_action if self._forced_action is not None
+                          else self.policy.select_action(features, greedy=True))
+            else:
+                action = self.policy.select_action(features, greedy=False)
             self.action_counts[action] += 1
 
             # Track for reward assignment (keep last seen)
@@ -158,6 +181,12 @@ class OnlineRLDefenseSelector(OpenAttack.Classifier):
 
         return np.array(all_probs)
 
+    def start_example(self):
+        """Called before each attacked example (v2 protocol). No-op in 'query' mode."""
+        if self.explore_mode == 'example':
+            self._forced_action = (random.randrange(self.policy.n_actions)
+                                   if random.random() < self.policy.eps else None)
+
     def observe_result(self, true_label: int, prediction_after_attack: int):
         """Called after each attacked example to provide reward.
 
@@ -169,12 +198,20 @@ class OnlineRLDefenseSelector(OpenAttack.Classifier):
         if self._current_features is None:
             return
 
-        if self.label_source == 'mv7':
-            # Deployment-realistic pseudo-label: no gold access. MV(k) gives us
-            # a vote-fraction distribution over classes on the last-seen text.
-            probs = self.mv_estimator.get_prob([self._current_text])[0]
-            pseudo_label = int(np.argmax(probs))
-            p = float(probs[pseudo_label])
+        if self.label_source != 'oracle':
+            # Deployment-realistic pseudo-label: no gold access.
+            if self.label_source == 'ens':
+                votes = np.array([int(np.argmax(d.get_prob([self._current_text])[0]))
+                                  for d in self.defenses.values()])
+                counts = np.bincount(votes, minlength=2)
+                pseudo_label = int(np.argmax(counts))
+                p = float(counts[pseudo_label]) / len(votes)
+            else:
+                # MV(k) / sc_mv@3 give a vote-fraction distribution on the last-seen text.
+                probs = self.mv_estimator.get_prob([self._current_text])[0]
+                pseudo_label = int(np.argmax(probs))
+                p = float(probs[pseudo_label])
+            self.pseudo_hits.append(int(pseudo_label == true_label))
             match = (prediction_after_attack == pseudo_label)
             if self.reward_mode == 'soft':
                 correct = p if match else -p

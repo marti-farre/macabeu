@@ -164,6 +164,7 @@ def online_agent_state(sel) -> dict:
         "total_reward": sel.total_reward,
         "reward_history": list(sel.reward_history),
         "current": (sel._current_features, sel._current_action, sel._current_text),
+        "pseudo_hits": list(getattr(sel, "pseudo_hits", [])),
     }
 
 
@@ -182,6 +183,8 @@ def restore_online_agent(sel, st: dict):
     sel.total_reward = st["total_reward"]
     sel.reward_history = list(st["reward_history"])
     sel._current_features, sel._current_action, sel._current_text = st["current"]
+    if hasattr(sel, "pseudo_hits"):          # absent in checkpoints made before 28/11
+        sel.pseudo_hits = list(st.get("pseudo_hits", []))
 
 
 # ------------------------------------------------------------------ file I/O

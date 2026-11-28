@@ -40,6 +40,7 @@ from victims.unk_fix_wrapper import UNK_TEXT
 from agent.defense_selector import RLDefenseSelector
 from agent import checkpoint as ckpt
 from utils.limited_attacker import LimitedAttacker
+from utils.per_example import subset_indices
 from utils.per_example import set_global_seeds, per_example_path, write_per_example
 
 
@@ -108,6 +109,13 @@ def create_attacker(attack_name, device):
             return OpenAttack.attackers.PWWSAttacker(token_unk=UNK_TEXT, lang='english', filter_words=filter_words)
         elif attack_name == 'Genetic':
             return OpenAttack.attackers.GeneticAttacker(lang='english', filter_words=filter_words)
+        # ACL-2027 additions (also used by DecisionRobust), same settings as BODEGA runs/attack.py.
+        # TextFooler needs the bodega_atk env (TensorFlow-CPU for the Universal Sentence Encoder).
+        elif attack_name == 'TextFooler':
+            return OpenAttack.attackers.TextFoolerAttacker(token_unk=UNK_TEXT, lang='english',
+                                                           filter_words=filter_words)
+        elif attack_name == 'PSO':
+            return OpenAttack.attackers.PSOAttacker(lang='english', filter_words=filter_words)
         else:
             raise ValueError(f"Unknown attacker: {attack_name}")
 
@@ -144,6 +152,9 @@ def main():
     # v2 protocol (ACL 2027): this script already follows BODEGA's evaluation
     # (OpenAttack AttackEval); v2 adds the query cap, a run seed and per-example output.
     parser.add_argument('--protocol', type=str, default='legacy', choices=['legacy', 'v2'])
+    parser.add_argument('--split', type=str, default='attack', choices=['attack', 'dev'])
+    parser.add_argument('--limit', type=int, default=None,
+                        help='Use a subset (dev: fixed random subset, same as eval_online).')
     parser.add_argument('--max_queries', type=int, default=0,
                         help='Cap victim queries per example (LimitedAttacker); 0 = no cap.')
     parser.add_argument('--seed', type=int, default=None,
@@ -178,7 +189,7 @@ def main():
     print("Loading attack dataset...")
     test_dataset = Dataset.from_generator(
         readfromfile_generator,
-        gen_kwargs={'subset': 'attack', 'dir': data_path,
+        gen_kwargs={'subset': args.split, 'dir': data_path,
                     'pretrained_model': pretrained_model, 'trim_text': True,
                     'with_pairs': with_pairs}
     )
@@ -189,6 +200,9 @@ def main():
         dataset = test_dataset.map(function=dataset_mapping_pairs)
         dataset = dataset.remove_columns(["text1", "text2"])
     dataset = dataset.remove_columns(["fake"])
+    keep = subset_indices(len(dataset), args.split, args.limit)
+    if keep is not None:
+        dataset = dataset.select(keep)
 
     print(f"Dataset size: {len(dataset)}")
 
@@ -284,6 +298,7 @@ def main():
                 f.write(f"Protocol: {args.protocol}\n")
                 f.write(f"Max queries: {args.max_queries}\n")
                 f.write(f"Seed: {args.seed}\n")
+                f.write(f"Split: {args.split}\n")
             f.write(f"\n# Results\n")
             f.write(f"Subset size: {len(dataset)}\n")
             f.write(f"Success score: {score_success}\n")
