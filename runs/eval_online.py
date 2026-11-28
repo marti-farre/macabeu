@@ -39,6 +39,8 @@ from victims.unk_fix_wrapper import UNK_TEXT
 # Macabeu imports
 from agent.online_selector import OnlineRLDefenseSelector
 from agent import checkpoint as ckpt
+from utils.limited_attacker import LimitedAttacker
+from utils.per_example import set_global_seeds, per_example_path, write_per_example
 
 
 ATTACKERS = ['DeepWordBug', 'BERTattack', 'PWWS', 'Genetic']
@@ -73,13 +75,21 @@ def load_victim(victim_model, model_path, task, device):
 def run_online_attack(attacker, online_victim, dataset_list, task, device,
                       semantic_scorer='BERTscore',
                       ckpt_path=None, ckpt_meta=None, ckpt_every_s=120.0,
-                      stop_after=None):
+                      stop_after=None, protocol='legacy'):
     """Run attack with online learning: update agent after each example.
 
     If ``ckpt_path`` is given, the full run state is saved at example
     boundaries (at most every ``ckpt_every_s`` seconds, and always at the end)
     and an existing checkpoint is resumed. Without it, behaviour is unchanged.
+
+    protocol='legacy' reproduces the submitted paper's online numbers: examples
+    the defended victim misclassifies before the attack are skipped (left out of
+    the denominator) and success is re-checked with one more defended query.
+    protocol='v2' follows BODEGA's static evaluation exactly (see
+    utils/per_example.py): every example is attacked and success is what
+    OpenAttack's own check accepted.
     """
+    assert protocol in ('legacy', 'v2'), protocol
 
     scorer = BODEGAScore(device, task, align_sentences=True,
                          semantic_scorer=semantic_scorer)
@@ -89,6 +99,7 @@ def run_online_attack(attacker, online_victim, dataset_list, task, device,
     total_queries = 0
     start_i = 0
     elapsed_before = 0.0
+    q_list = []          # per-example victim queries (v2 per-example dump)
     rng_roots = {'victim': online_victim, 'attacker': attacker}
 
     if ckpt_path is not None and ckpt_path.exists():
@@ -96,6 +107,7 @@ def run_online_attack(attacker, online_victim, dataset_list, task, device,
         ckpt.check_meta(st['meta'], ckpt_meta, ckpt_path)
         start_i = st['next_i']
         n_success, n_total, total_queries = st['n_success'], st['n_total'], st['total_queries']
+        q_list = list(st.get('q_list', []))
         elapsed_before = st['elapsed']
         ckpt.restore_scorer(scorer, st['pairs'])
         ckpt.restore_online_agent(online_victim, st['agent'])
@@ -108,6 +120,7 @@ def run_online_attack(attacker, online_victim, dataset_list, task, device,
         ckpt.save(ckpt_path, {
             'meta': ckpt_meta, 'next_i': next_i,
             'n_success': n_success, 'n_total': n_total, 'total_queries': total_queries,
+            'q_list': list(q_list),
             'elapsed': elapsed, 'pairs': ckpt.scorer_pairs(scorer),
             'agent': ckpt.online_agent_state(online_victim),
             'rng_objects': ckpt.object_rng_states(rng_roots),
@@ -123,9 +136,41 @@ def run_online_attack(attacker, online_victim, dataset_list, task, device,
         true_label = inst["y"]
         n_total += 1
 
-        # Check if victim classifies correctly before attack
-        orig_pred = online_victim.get_pred([x_orig])[0]
-        if orig_pred != true_label:
+        if protocol == 'v2':
+            # BODEGA protocol: attack every example; OpenAttack's attacker call
+            # sets the goal to "change the defended victim's original decision"
+            # and raises if its own final check fails.
+            online_victim.set_context(inst, None)
+            try:
+                try:
+                    adv_text = attacker(online_victim, inst)
+                except Exception:
+                    adv_text = None
+                queries = online_victim.context.invoke
+            finally:
+                online_victim.clear_context()
+            total_queries += queries
+            q_list.append(queries)
+            if adv_text is not None:
+                n_success += 1
+            scorer.after_attack({"x": x_orig, "y": true_label}, adv_text)
+            # ONLINE LEARNING: the defender observes its decision on the text it
+            # finally received (adversarial if the attack produced one).
+            final_pred = online_victim.get_pred([adv_text if adv_text is not None else x_orig])[0]
+            online_victim.observe_result(true_label, final_pred)
+            if (i + 1) % 50 == 0:
+                elapsed = elapsed_before + time.time() - start_time
+                print(f"  [{i+1}/{len(dataset_list)}] ASR={n_success / max(n_total, 1):.3f} | "
+                      f"eps={online_victim.policy.eps:.3f} | "
+                      f"avg_queries={total_queries / max(n_total, 1):.0f} | {elapsed:.0f}s", flush=True)
+            legacy = False
+        else:
+            orig_pred = online_victim.get_pred([x_orig])[0]
+            legacy = True
+
+        if not legacy:
+            pass
+        elif orig_pred != true_label:
             # Skip misclassified (consistent with BODEGA eval)
             pass
         else:
@@ -204,6 +249,8 @@ def run_online_attack(attacker, online_victim, dataset_list, task, device,
         'time': attack_time,
         'n_total': n_total,
         'n_success': n_success,
+        'scorer': scorer,
+        'q_list': q_list,
     }
 
 
@@ -234,6 +281,12 @@ def main():
     parser.add_argument('--checkpoint_dir', type=str, default=None,
                         help='Save resumable state here and resume from it if present.')
     parser.add_argument('--checkpoint_every_s', type=float, default=120.0)
+    # v2 protocol (ACL 2027): same rules as the static rows; see BODEGA utils/per_example.py
+    parser.add_argument('--protocol', type=str, default='legacy', choices=['legacy', 'v2'])
+    parser.add_argument('--max_queries', type=int, default=0,
+                        help='Cap victim queries per example (LimitedAttacker); 0 = no cap.')
+    parser.add_argument('--seed', type=int, default=None,
+                        help='Run seed: global RNGs and agent/defence seeds. None = legacy fixed seeds.')
     # Testing only: restrict the dataset / simulate a kill after N examples.
     parser.add_argument('--limit', type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument('--stop_after', type=int, default=None, help=argparse.SUPPRESS)
@@ -280,9 +333,11 @@ def main():
         print(f"{'='*60}")
 
         # Fresh online agent for each attacker
+        if args.seed is not None:
+            set_global_seeds(args.seed)
         online_victim = OnlineRLDefenseSelector(
             base_victim,
-            seed=42,
+            seed=42 if args.seed is None else 42 + args.seed,
             lr=args.lr,
             max_eps=args.max_eps,
             min_eps=args.min_eps,
@@ -295,12 +350,16 @@ def main():
 
         with no_ssl_verify():
             attacker = create_attacker(attack_name, device)
+        if args.max_queries > 0:
+            attacker = LimitedAttacker(attacker, args.max_queries)
 
         ckpt_path = ckpt_meta = None
         if args.checkpoint_dir:
+            v2_tag = '' if args.protocol == 'legacy' else (
+                f"_v2q{args.max_queries}s{args.seed if args.seed is not None else 'x'}")
             ckpt_path = pathlib.Path(args.checkpoint_dir) / (
                 f"online_{task}_{args.victim_model}_{attack_name}_"
-                f"{args.label_source}_{args.reward_mode}.pt")
+                f"{args.label_source}_{args.reward_mode}{v2_tag}.pt")
             ckpt_meta = {
                 'script': 'eval_online', 'task': task, 'victim': args.victim_model,
                 'attack': attack_name, 'label_source': args.label_source,
@@ -309,6 +368,9 @@ def main():
                 'warmup': args.warmup, 'semantic_scorer': args.semantic_scorer,
                 'dataset_len': len(dataset_list),
             }
+            if args.protocol != 'legacy':   # legacy checkpoints keep their exact meta
+                ckpt_meta.update({'protocol': args.protocol, 'max_queries': args.max_queries,
+                                  'seed': args.seed})
 
         with no_ssl_verify():
             res = run_online_attack(
@@ -316,6 +378,7 @@ def main():
                 semantic_scorer=args.semantic_scorer,
                 ckpt_path=ckpt_path, ckpt_meta=ckpt_meta,
                 ckpt_every_s=args.checkpoint_every_s, stop_after=args.stop_after,
+                protocol=args.protocol,
             )
 
         results[attack_name] = res
@@ -355,6 +418,12 @@ def main():
             f.write(f"Warmup: {args.warmup}\n")
             f.write(f"Pretrained: {args.pretrained or 'none'}\n")
             f.write(f"Semantic scorer: {args.semantic_scorer}\n")
+            if args.protocol != 'legacy':
+                f.write(f"Label source: {args.label_source}\n")
+                f.write(f"Reward mode: {args.reward_mode}\n")
+                f.write(f"Protocol: {args.protocol}\n")
+                f.write(f"Max queries: {args.max_queries}\n")
+                f.write(f"Seed: {args.seed}\n")
             f.write(f"\n# Results\n")
             f.write(f"Subset size: {res['n_total']}\n")
             f.write(f"Success score: {res['success']}\n")
@@ -369,6 +438,9 @@ def main():
             f.write(f"\n# Learning Curve (window=20)\n")
             for j, val in enumerate(curve):
                 f.write(f"{j},{val:.4f}\n")
+        if args.protocol != 'legacy':
+            write_per_example(per_example_path(out_file), res['scorer'],
+                              labels=[d['y'] for d in dataset_list], queries=res['q_list'])
 
         # Save trained online model
         model_out = output_dir / f"online_model_{task}_{args.victim_model}_{attack_name}.pth"

@@ -39,6 +39,8 @@ from victims.unk_fix_wrapper import UNK_TEXT
 # Macabeu imports
 from agent.defense_selector import RLDefenseSelector
 from agent import checkpoint as ckpt
+from utils.limited_attacker import LimitedAttacker
+from utils.per_example import set_global_seeds, per_example_path, write_per_example
 
 
 def run_chunked_eval(attack_eval, attacker, victim, scorer, dataset,
@@ -139,7 +141,16 @@ def main():
                         help='Examples per checkpoint when --checkpoint_dir is set.')
     # Testing only: simulate a kill after N examples.
     parser.add_argument('--stop_after', type=int, default=None, help=argparse.SUPPRESS)
+    # v2 protocol (ACL 2027): this script already follows BODEGA's evaluation
+    # (OpenAttack AttackEval); v2 adds the query cap, a run seed and per-example output.
+    parser.add_argument('--protocol', type=str, default='legacy', choices=['legacy', 'v2'])
+    parser.add_argument('--max_queries', type=int, default=0,
+                        help='Cap victim queries per example (LimitedAttacker); 0 = no cap.')
+    parser.add_argument('--seed', type=int, default=None,
+                        help='Run seed: global RNGs and selector/defence seeds. None = legacy fixed seeds.')
     args = parser.parse_args()
+    if args.seed is not None:
+        set_global_seeds(args.seed)
 
     task = args.task
     data_path = pathlib.Path(args.data_path)
@@ -159,7 +170,7 @@ def main():
     victim = RLDefenseSelector(
         base_victim,
         policy_path=args.policy_path,
-        seed=42,
+        seed=42 if args.seed is None else 42 + args.seed,
         verbose=False
     )
 
@@ -193,6 +204,8 @@ def main():
         # Create attacker
         with no_ssl_verify():
             attacker = create_attacker(attack_name, device)
+        if args.max_queries > 0:
+            attacker = LimitedAttacker(attacker, args.max_queries)
 
         # Run attack evaluation
         scorer = BODEGAScore(device, task, align_sentences=True,
@@ -204,14 +217,19 @@ def main():
 
         ckpt_path = None
         if args.checkpoint_dir:
+            v2_tag = '' if args.protocol == 'legacy' else (
+                f"_v2q{args.max_queries}s{args.seed if args.seed is not None else 'x'}")
             ckpt_path = pathlib.Path(args.checkpoint_dir) / (
-                f"offline_{task}_{args.victim_model}_{attack_name}.pt")
+                f"offline_{task}_{args.victim_model}_{attack_name}{v2_tag}.pt")
             ckpt_meta = {
                 'script': 'eval_defense_agent', 'task': task, 'victim': args.victim_model,
                 'attack': attack_name, 'policy': args.policy_path,
                 'semantic_scorer': args.semantic_scorer, 'dataset_len': len(dataset),
                 'chunk_size': args.chunk_size,
             }
+            if args.protocol != 'legacy':
+                ckpt_meta.update({'protocol': args.protocol, 'max_queries': args.max_queries,
+                                  'seed': args.seed})
             avg_q, attack_time = run_chunked_eval(
                 attack_eval, attacker, victim, scorer, dataset,
                 ckpt_path, ckpt_meta, args.chunk_size, stop_after=args.stop_after)
@@ -262,6 +280,10 @@ def main():
             f.write(f"Victim: {args.victim_model}\n")
             f.write(f"Defense: rl_defense\n")
             f.write(f"Semantic scorer: {args.semantic_scorer}\n")
+            if args.protocol != 'legacy':
+                f.write(f"Protocol: {args.protocol}\n")
+                f.write(f"Max queries: {args.max_queries}\n")
+                f.write(f"Seed: {args.seed}\n")
             f.write(f"\n# Results\n")
             f.write(f"Subset size: {len(dataset)}\n")
             f.write(f"Success score: {score_success}\n")
@@ -274,6 +296,9 @@ def main():
             f.write(f"\n# Defense Action Distribution\n")
             for name, stats in action_stats.items():
                 f.write(f"{name}: {stats['count']} ({stats['pct']:.1f}%)\n")
+        if args.protocol != 'legacy':
+            write_per_example(per_example_path(out_file), scorer,
+                              labels=[d['y'] for d in dataset])
         if ckpt_path is not None:
             ckpt.mark_done(ckpt_path)
 
