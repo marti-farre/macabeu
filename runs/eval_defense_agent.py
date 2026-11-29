@@ -116,6 +116,9 @@ def create_attacker(attack_name, device):
                                                            filter_words=filter_words)
         elif attack_name == 'PSO':
             return OpenAttack.attackers.PSOAttacker(lang='english', filter_words=filter_words)
+        elif attack_name == 'Mixed':   # unknown attacker: one of 6 per example, by text hash
+            from utils.mixed_attacker import MixedAttacker
+            return MixedAttacker(device)
         else:
             raise ValueError(f"Unknown attacker: {attack_name}")
 
@@ -128,6 +131,9 @@ def load_victim(victim_model, model_path, task, device):
         return VictimTransformer(model_path, task, PRETRAINED_BERT, False, device), PRETRAINED_BERT
     elif victim_model == 'GEMMA':
         return VictimTransformer(model_path, task, PRETRAINED_GEMMA_2B, True, device), PRETRAINED_GEMMA_2B
+    elif victim_model == 'DECIDER':   # served by acl2027/decider/decider_server.py
+        from victims.decider_client import VictimDecider
+        return VictimDecider(task), PRETRAINED_BERT
     else:
         raise ValueError(f"Unknown victim: {victim_model}")
 

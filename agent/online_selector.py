@@ -58,6 +58,7 @@ class OnlineRLDefenseSelector(OpenAttack.Classifier):
         mv_k: int = 7,
         mv_perturb_prob: float = 0.1,
         explore_mode: str = 'query',
+        update_mode: str = 'chosen',
     ):
         # label_source: 'oracle' uses the gold label; 'mv7' derives a pseudo-label
         # from a MajorityVote(k=mv_k) wrapper on the base victim (no gold access).
@@ -78,7 +79,15 @@ class OnlineRLDefenseSelector(OpenAttack.Classifier):
         if explore_mode not in ('query', 'example'):
             raise ValueError(f"explore_mode must be 'query' or 'example', got {explore_mode}")
         self.explore_mode = explore_mode
+        # update_mode: 'chosen' - learn only from the served action (original MACABEU);
+        #              'all'    - full-information update: every defence is scored on the final
+        #                         text, as in offline training (defense_env), so no exploration
+        #                         has to be served to the attacker.
+        if update_mode not in ('chosen', 'all'):
+            raise ValueError(f"update_mode must be 'chosen' or 'all', got {update_mode}")
+        self.update_mode = update_mode
         self._forced_action = None
+        self._first_pred = -1        # -1 = not tracking (legacy); None = waiting for 1st query
 
         self.victim = victim
         self.action_space = action_space or DEFAULT_ACTION_SPACE
@@ -178,11 +187,14 @@ class OnlineRLDefenseSelector(OpenAttack.Classifier):
 
             prob = self.defenses[action].get_prob([text])
             all_probs.append(prob[0])
+            if self._first_pred is None:     # attacker's first query = the original text
+                self._first_pred = int(np.argmax(prob[0]))
 
         return np.array(all_probs)
 
     def start_example(self):
-        """Called before each attacked example (v2 protocol). No-op in 'query' mode."""
+        """Called before each attacked example (v2 protocol)."""
+        self._first_pred = None
         if self.explore_mode == 'example':
             self._forced_action = (random.randrange(self.policy.n_actions)
                                    if random.random() < self.policy.eps else None)
@@ -198,11 +210,15 @@ class OnlineRLDefenseSelector(OpenAttack.Classifier):
         if self._current_features is None:
             return
 
+        votes = None
+        if self.update_mode == 'all' or self.label_source == 'ens':
+            # each defence's decision on the final text (the served one keeps its decision)
+            votes = np.array([int(prediction_after_attack) if (self.update_mode == 'all' and a == self._current_action)
+                              else int(np.argmax(self.defenses[a].get_prob([self._current_text])[0]))
+                              for a in range(len(self.defenses))])
         if self.label_source != 'oracle':
             # Deployment-realistic pseudo-label: no gold access.
             if self.label_source == 'ens':
-                votes = np.array([int(np.argmax(d.get_prob([self._current_text])[0]))
-                                  for d in self.defenses.values()])
                 counts = np.bincount(votes, minlength=2)
                 pseudo_label = int(np.argmax(counts))
                 p = float(counts[pseudo_label]) / len(votes)
@@ -218,16 +234,24 @@ class OnlineRLDefenseSelector(OpenAttack.Classifier):
             else:
                 correct = 1.0 if match else -1.0
         else:
+            pseudo_label, p = true_label, 1.0
             correct = 1.0 if prediction_after_attack == true_label else -1.0
         cost = DEFENSE_COSTS.get(self._current_action, 0.0)
         reward = correct - cost
 
         # Store experience
-        self.replay_buffer.push(
-            self._current_features,
-            self._current_action,
-            reward
-        )
+        if self.update_mode == 'all':
+            for a in range(len(self.defenses)):
+                m = (votes[a] == pseudo_label)
+                c = (p if m else -p) if (self.reward_mode == 'soft' and self.label_source != 'oracle') \
+                    else (1.0 if m else -1.0)
+                self.replay_buffer.push(self._current_features, a, c - DEFENSE_COSTS.get(a, 0.0))
+        else:
+            self.replay_buffer.push(
+                self._current_features,
+                self._current_action,
+                reward
+            )
 
         self.total_reward += reward
         self.example_count += 1

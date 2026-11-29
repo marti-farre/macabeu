@@ -64,6 +64,9 @@ def create_attacker(attack_name, device):
                                                            filter_words=filter_words)
         elif attack_name == 'PSO':
             return OpenAttack.attackers.PSOAttacker(lang='english', filter_words=filter_words)
+        elif attack_name == 'Mixed':   # unknown attacker: one of 6 per example, by text hash
+            from utils.mixed_attacker import MixedAttacker
+            return MixedAttacker(device)
         else:
             raise ValueError(f"Unknown attacker: {attack_name}")
 
@@ -75,6 +78,9 @@ def load_victim(victim_model, model_path, task, device):
         return VictimTransformer(model_path, task, PRETRAINED_BERT, False, device), PRETRAINED_BERT
     elif victim_model == 'GEMMA':
         return VictimTransformer(model_path, task, PRETRAINED_GEMMA_2B, True, device), PRETRAINED_GEMMA_2B
+    elif victim_model == 'DECIDER':   # served by acl2027/decider/decider_server.py
+        from victims.decider_client import VictimDecider
+        return VictimDecider(task), PRETRAINED_BERT
     else:
         raise ValueError(f"Unknown victim: {victim_model}")
 
@@ -107,6 +113,7 @@ def run_online_attack(attacker, online_victim, dataset_list, task, device,
     start_i = 0
     elapsed_before = 0.0
     q_list = []          # per-example victim queries (v2 per-example dump)
+    d_list = []          # per-example (decision on original text, fresh decision on final text)
     rng_roots = {'victim': online_victim, 'attacker': attacker}
 
     if ckpt_path is not None and ckpt_path.exists():
@@ -115,6 +122,7 @@ def run_online_attack(attacker, online_victim, dataset_list, task, device,
         start_i = st['next_i']
         n_success, n_total, total_queries = st['n_success'], st['n_total'], st['total_queries']
         q_list = list(st.get('q_list', []))
+        d_list = list(st.get('d_list', []))
         elapsed_before = st['elapsed']
         ckpt.restore_scorer(scorer, st['pairs'])
         ckpt.restore_online_agent(online_victim, st['agent'])
@@ -127,7 +135,7 @@ def run_online_attack(attacker, online_victim, dataset_list, task, device,
         ckpt.save(ckpt_path, {
             'meta': ckpt_meta, 'next_i': next_i,
             'n_success': n_success, 'n_total': n_total, 'total_queries': total_queries,
-            'q_list': list(q_list),
+            'q_list': list(q_list), 'd_list': list(d_list),
             'elapsed': elapsed, 'pairs': ckpt.scorer_pairs(scorer),
             'agent': ckpt.online_agent_state(online_victim),
             'rng_objects': ckpt.object_rng_states(rng_roots),
@@ -164,7 +172,9 @@ def run_online_attack(attacker, online_victim, dataset_list, task, device,
             scorer.after_attack({"x": x_orig, "y": true_label}, adv_text)
             # ONLINE LEARNING: the defender observes its decision on the text it
             # finally received (adversarial if the attack produced one).
+            first_pred = online_victim._first_pred
             final_pred = online_victim.get_pred([adv_text if adv_text is not None else x_orig])[0]
+            d_list.append((-1 if first_pred is None else int(first_pred), int(final_pred)))
             online_victim.observe_result(true_label, final_pred)
             if (i + 1) % 50 == 0:
                 elapsed = elapsed_before + time.time() - start_time
@@ -258,7 +268,7 @@ def run_online_attack(attacker, online_victim, dataset_list, task, device,
         'n_total': n_total,
         'n_success': n_success,
         'scorer': scorer,
-        'q_list': q_list,
+        'q_list': q_list, 'd_list': d_list,
     }
 
 
@@ -291,6 +301,8 @@ def main():
     parser.add_argument('--checkpoint_every_s', type=float, default=120.0)
     # v2 protocol (ACL 2027): same rules as the static rows; see BODEGA utils/per_example.py
     parser.add_argument('--protocol', type=str, default='legacy', choices=['legacy', 'v2'])
+    parser.add_argument('--update_mode', type=str, default='chosen', choices=['chosen', 'all'],
+                        help="'all' = score every defence on the final text and update all actions.")
     parser.add_argument('--explore_mode', type=str, default='query', choices=['query', 'example'],
                         help="'example' = one explore/exploit draw per attacked example (v2 only).")
     parser.add_argument('--split', type=str, default='attack', choices=['attack', 'dev'],
@@ -359,6 +371,7 @@ def main():
             verbose=False,
             label_source=args.label_source,
             explore_mode=args.explore_mode,
+            update_mode=args.update_mode,
             reward_mode=args.reward_mode,
         )
 
@@ -372,7 +385,8 @@ def main():
             v2_tag = '' if args.protocol == 'legacy' else (
                 f"_v2q{args.max_queries}s{args.seed if args.seed is not None else 'x'}"
                 + ('' if args.split == 'attack' else f"_{args.split}{len(dataset_list)}")
-                + ('' if args.explore_mode == 'query' else f"_x{args.explore_mode}"))
+                + ('' if args.explore_mode == 'query' else f"_x{args.explore_mode}")
+                + ('' if args.update_mode == 'chosen' else f"_u{args.update_mode}"))
             ckpt_path = pathlib.Path(args.checkpoint_dir) / (
                 f"online_{task}_{args.victim_model}_{attack_name}_"
                 f"{args.label_source}_{args.reward_mode}{v2_tag}.pt")
@@ -387,7 +401,8 @@ def main():
             if args.protocol != 'legacy':   # legacy checkpoints keep their exact meta
                 ckpt_meta.update({'protocol': args.protocol, 'max_queries': args.max_queries,
                                   'seed': args.seed, 'split': args.split,
-                                  'explore_mode': args.explore_mode})
+                                  'explore_mode': args.explore_mode,
+                                  'update_mode': args.update_mode})
 
         with no_ssl_verify():
             res = run_online_attack(
@@ -443,6 +458,7 @@ def main():
                 f.write(f"Seed: {args.seed}\n")
                 f.write(f"Split: {args.split}\n")
                 f.write(f"Explore mode: {args.explore_mode}\n")
+                f.write(f"Update mode: {args.update_mode}\n")
             f.write(f"\n# Results\n")
             f.write(f"Subset size: {res['n_total']}\n")
             f.write(f"Success score: {res['success']}\n")
@@ -463,6 +479,11 @@ def main():
         if args.protocol != 'legacy':
             write_per_example(per_example_path(out_file), res['scorer'],
                               labels=[d['y'] for d in dataset_list], queries=res['q_list'])
+            dpath = pathlib.Path(str(per_example_path(out_file)).replace('perex_', 'diag_'))
+            with open(dpath, 'w') as f:
+                f.write("idx\tlabel\tfirst_pred\tfinal_pred\n")
+                for j, (d, (fp, fn)) in enumerate(zip(dataset_list, res['d_list'])):
+                    f.write(f"{j}\t{d['y']}\t{fp}\t{fn}\n")
 
         # Save trained online model
         model_out = output_dir / f"online_model_{task}_{args.victim_model}_{attack_name}.pth"

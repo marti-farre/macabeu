@@ -83,6 +83,13 @@ def main():
                         help='Which attackers to use')
     parser.add_argument('--max_examples', type=int, default=0,
                         help='Max examples to process (0 = all)')
+    # ACL 2027 fix: the policy must be trained on the TRAIN split (the paper says so; the
+    # original runs used the attack split, i.e. the test data). Defaults keep the old behaviour.
+    parser.add_argument('--split', type=str, default='attack', choices=['train', 'dev', 'attack'])
+    parser.add_argument('--n_sample', type=int, default=0,
+                        help='Fixed random sample (RandomState(0)) of the split before filtering')
+    parser.add_argument('--max_queries', type=int, default=0,
+                        help='Query cap per example (500 = same as the v2 evaluation)')
     args = parser.parse_args()
 
     task = args.task
@@ -102,7 +109,7 @@ def main():
     print("Loading attack dataset...")
     test_dataset = Dataset.from_generator(
         readfromfile_generator,
-        gen_kwargs={'subset': 'attack', 'dir': data_path,
+        gen_kwargs={'subset': args.split, 'dir': data_path,
                     'pretrained_model': pretrained_model, 'trim_text': True,
                     'with_pairs': with_pairs}
     )
@@ -113,6 +120,10 @@ def main():
         dataset = test_dataset.map(function=dataset_mapping_pairs)
         dataset = dataset.remove_columns(["text1", "text2"])
     dataset = dataset.remove_columns(["fake"])
+    if args.n_sample and len(dataset) > args.n_sample:
+        keep = sorted(int(k) for k in np.random.RandomState(0).permutation(len(dataset))[:args.n_sample])
+        dataset = dataset.select(keep)
+    print(f"Split: {args.split}, {len(dataset)} examples before filtering")
 
     # Filter to correctly classified examples (untargeted attack setting)
     dataset_list = [inst for inst in dataset if victim.get_pred([inst["x"]])[0] == inst["y"]]
@@ -158,6 +169,9 @@ def main():
 
         with no_ssl_verify():
             attacker = create_attacker(attack_name, device)
+        if args.max_queries > 0:
+            from utils.limited_attacker import LimitedAttacker
+            attacker = LimitedAttacker(attacker, args.max_queries)
 
         success_count = 0
         for i, inst in enumerate(dataset_list):
