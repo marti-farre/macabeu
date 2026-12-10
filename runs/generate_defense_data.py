@@ -90,6 +90,12 @@ def main():
                         help='Fixed random sample (RandomState(0)) of the split before filtering')
     parser.add_argument('--max_queries', type=int, default=0,
                         help='Query cap per example (500 = same as the v2 evaluation)')
+    # ACL 2027: adaptive training data. Attack the victim AS DEFENDED BY a given policy, so the
+    # adversarial texts are the ones that get through the defences the policy actually picks.
+    parser.add_argument('--attack_through_policy', type=str, default=None,
+                        help='Policy .pth: attack RLDefenseSelector(victim, policy) instead of the bare victim')
+    parser.add_argument('--skip_clean', action='store_true',
+                        help='Do not add clean rows (they are already in the data being extended)')
     args = parser.parse_args()
 
     task = args.task
@@ -134,6 +140,11 @@ def main():
     # Setup defense environment
     print("Setting up defense environment...")
     defense_env = DefenseEnvironment(victim, seed=42)
+    attack_victim = victim
+    if args.attack_through_policy:
+        from agent.defense_selector import RLDefenseSelector
+        attack_victim = RLDefenseSelector(victim, policy_path=args.attack_through_policy, seed=42, verbose=False)
+        print(f"Attacking THROUGH policy {args.attack_through_policy}")
     feature_extractor = TextFeatureExtractor()
     n_actions = len(DEFAULT_ACTION_SPACE)
     action_names = get_action_names()
@@ -147,7 +158,7 @@ def main():
 
     # Phase 1: Clean examples
     print("\n=== Evaluating clean examples ===")
-    for i, inst in enumerate(dataset_list):
+    for i, inst in enumerate([] if args.skip_clean else dataset_list):
         text = inst["x"]
         label = inst["y"]
         features = feature_extractor.extract(text)
@@ -181,11 +192,11 @@ def main():
             # Generate adversarial example
             try:
                 goal = OpenAttack.attack_assist.goal.ClassifierGoal(label, False)
-                victim.set_context(inst, None)
+                attack_victim.set_context(inst, None)
                 try:
-                    adv_text = attacker(victim, inst)
+                    adv_text = attacker(attack_victim, inst)
                 finally:
-                    victim.clear_context()
+                    attack_victim.clear_context()
             except Exception as e:
                 print(f"  Attack failed on example {i}: {e}")
                 adv_text = None
