@@ -33,6 +33,11 @@ def main():
     parser.add_argument('--buffer_size', type=int, default=10000, help='Replay buffer size')
     parser.add_argument('--val_split', type=float, default=0.2, help='Validation split')
     parser.add_argument('--warmup_steps', type=int, default=500, help='Epsilon decay steps')
+    # ACL 2027 trade-off sweep (operating points chosen on the dev split). Defaults = original.
+    parser.add_argument('--clean_weight', type=float, default=1.0,
+                        help='Weight of clean (unattacked) examples vs adversarial ones')
+    parser.add_argument('--cost_scale', type=float, default=1.0,
+                        help='Multiplier of the per-defence cost in the reward')
     args = parser.parse_args()
 
     # Load data
@@ -42,6 +47,14 @@ def main():
     rewards = data['rewards']    # (N, 8)
     attack_types = data['attack_types']  # (N,)
     action_names = list(data['action_names'])
+    if args.clean_weight != 1.0 or args.cost_scale != 1.0:
+        # rewards = correct - cost. Scaling a row's rewards by w > 0 is importance weighting
+        # for the greedy choice (argmax over actions of the expected weighted reward).
+        from agent.defense_env import DEFENSE_COSTS
+        cost = np.array([DEFENSE_COSTS.get(i, 0.0) for i in range(rewards.shape[1])], dtype=np.float32)
+        w = np.where(attack_types == 'clean', args.clean_weight, 1.0).astype(np.float32)[:, None]
+        rewards = w * ((rewards + cost) - args.cost_scale * cost)
+        print(f"Trade-off: clean_weight={args.clean_weight} cost_scale={args.cost_scale}")
 
     n_examples, n_features = features.shape
     n_actions = rewards.shape[1]
