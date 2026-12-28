@@ -38,6 +38,9 @@ def main():
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--passes", type=int, default=3)
+    ap.add_argument("--statics", nargs="*", default=None, help="subset of static rows, e.g. none_0 spellcheck_mv_3")
+    ap.add_argument("--online", nargs="*", default=None, help="subset of online rows, e.g. mv7_g mv7_q")
+    ap.add_argument("--no_off", action="store_true")
     a = ap.parse_args()
     import torch
     dev = torch.device("cuda")
@@ -63,13 +66,18 @@ def main():
 
     s = 42 + a.seed
     for name, p in STATIC:
+        if a.statics is not None and f"{name}_{p}" not in a.statics:
+            continue
         d = get_defense(name, base, param=p, seed=s, verbose=False)
         P = [batched(d, X) for _ in range(a.passes)]
         record(f"{name}_{p}", P, (P[0] == P[1]).mean())
-    off = RLDefenseSelector(base, policy_path=a.policy_path, seed=s, verbose=False)
-    P = [batched(off, X) for _ in range(a.passes)]
-    record("off", P, (P[0] == P[1]).mean())
+    if not a.no_off:
+        off = RLDefenseSelector(base, policy_path=a.policy_path, seed=s, verbose=False)
+        P = [batched(off, X) for _ in range(a.passes)]
+        record("off", P, (P[0] == P[1]).mean())
     for name, (ls, mx, mn) in ONLINE.items():
+        if a.online is not None and name not in a.online:
+            continue
         set_global_seeds(a.seed)
         on = OnlineRLDefenseSelector(base, seed=s, max_eps=mx, min_eps=mn, warmup_examples=50,
                                      pretrained_path=a.policy_path, label_source=ls, reward_mode="hard",
