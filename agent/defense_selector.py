@@ -1,6 +1,6 @@
 """RL-based defense selector wrapping an OpenAttack classifier.
 
-At inference time, the trained Q-network selects the best defense
+At inference time, the trained policy network selects the best defense
 per input text. Drop-in replacement for any static defense wrapper.
 
 Requires BODEGA in PYTHONPATH for defense implementations.
@@ -12,13 +12,13 @@ import numpy as np
 import OpenAttack
 
 from agent.features import TextFeatureExtractor
-from agent.q_network import DefensePolicy
+from agent.policy_network import DefensePolicy
 from agent.defense_env import DEFAULT_ACTION_SPACE, get_action_names
 from defenses.preprocessing import get_defense
 
 
 class RLDefenseSelector(OpenAttack.Classifier):
-    """Adaptive defense selector using a trained Q-network."""
+    """Adaptive defense selector using a trained policy network."""
 
     def __init__(
         self,
@@ -43,7 +43,7 @@ class RLDefenseSelector(OpenAttack.Classifier):
             action_names=action_names
         )
         self.policy.load(policy_path)
-        self.policy.q_net.eval()
+        self.policy.net.eval()
 
         # Pre-create defense wrappers
         self.defenses = {}

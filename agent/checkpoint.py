@@ -7,7 +7,7 @@ uninterrupted run would have:
 
   * loop position and running counters,
   * the BODEGA scorer's accumulated (original, adversarial) pairs,
-  * the online agent (Q-network, Adam state, epsilon schedule, replay buffer,
+  * the online agent (policy network, Adam state, epsilon schedule, replay buffer,
     statistics) when there is one,
   * every random-number generator: the global ones (random, numpy, torch, CUDA)
     and the private ones held by defence wrappers (``self.rng``,
@@ -152,7 +152,7 @@ def restore_scorer(scorer, pairs):
 def online_agent_state(sel) -> dict:
     pol = sel.policy
     return {
-        "q_net": {k: v.detach().cpu().clone() for k, v in pol.q_net.state_dict().items()},
+        "net": {k: v.detach().cpu().clone() for k, v in pol.net.state_dict().items()},
         "optimizer": pol.optimizer.state_dict(),
         "eps": pol.eps, "max_eps": pol.max_eps, "min_eps": pol.min_eps,
         "warmup_steps": pol.warmup_steps, "step_count": pol.step_count,
@@ -170,7 +170,7 @@ def online_agent_state(sel) -> dict:
 
 def restore_online_agent(sel, st: dict):
     pol = sel.policy
-    pol.q_net.load_state_dict(st["q_net"])
+    pol.net.load_state_dict(st["net"] if "net" in st else st["q_net"])  # "q_net": older checkpoints
     pol.optimizer.load_state_dict(st["optimizer"])
     pol.eps, pol.max_eps, pol.min_eps = st["eps"], st["max_eps"], st["min_eps"]
     pol.warmup_steps, pol.step_count = st["warmup_steps"], st["step_count"]

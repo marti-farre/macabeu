@@ -1,6 +1,6 @@
 """Train the RL defense selector agent on pre-generated data.
 
-Loads the NPZ file from generate_defense_data.py and trains a Q-network
+Loads the NPZ file from generate_defense_data.py and trains the policy network
 using experience replay (contextual bandit formulation, gamma=0).
 
 Usage:
@@ -15,7 +15,7 @@ import random
 import numpy as np
 import torch
 
-from agent.q_network import DefensePolicy
+from agent.policy_network import DefensePolicy
 from agent.replay_buffer import ReplayBuffer
 
 random.seed(42)

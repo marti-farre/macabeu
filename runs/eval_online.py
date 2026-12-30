@@ -1,7 +1,7 @@
 """Online RL defense evaluation: the agent learns DURING the attack.
 
 Unlike eval_defense_agent.py (frozen policy), this script lets the
-agent update its Q-network after each attacked example. The agent
+agent update its policy network after each attacked example. The agent
 starts uncertain and progressively adapts to the attacker's strategy.
 
 Requires BODEGA in PYTHONPATH.

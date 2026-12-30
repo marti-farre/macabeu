@@ -1,14 +1,14 @@
 """Online RL defense selector that learns during the attack.
 
 Unlike the offline selector (frozen policy), this one updates its
-Q-network after each attacked example, adapting in real-time to
+policy network after each attacked example, adapting in real-time to
 the attacker's strategy.
 
 Flow per example:
   1. Attacker queries victim multiple times to craft adversarial text
   2. Each query goes through our selector → picks defense based on features
   3. After the full attack on this example, we observe the outcome
-  4. Update Q-network with this experience
+  4. Update the policy network with this experience
   5. Next example benefits from the updated policy
 
 Requires BODEGA in PYTHONPATH.
@@ -22,7 +22,7 @@ import torch
 import OpenAttack
 
 from agent.features import TextFeatureExtractor
-from agent.q_network import DefensePolicy
+from agent.policy_network import DefensePolicy
 from agent.replay_buffer import ReplayBuffer
 from agent.defense_env import DEFAULT_ACTION_SPACE, get_action_names, DEFENSE_COSTS
 from defenses.preprocessing import get_defense
@@ -37,7 +37,7 @@ class OnlineRLDefenseSelector(OpenAttack.Classifier):
       - Tracks the (features, action) for later reward assignment
 
     Call `observe_result(true_label)` after each attacked example to
-    inject the reward and update the Q-network.
+    inject the reward and update the policy network.
     """
 
     def __init__(

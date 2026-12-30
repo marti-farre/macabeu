@@ -19,7 +19,7 @@ MACABEU is an RL-based **adaptive defense selector** that dynamically chooses wh
 ```
                           MACABEU Pipeline
  ┌─────────┐    ┌──────────────────┐    ┌───────────┐    ┌────────┐
- │  Input   │───>│ Feature Extractor │───>│ Q-Network │───>│ Select │
+ │  Input   │───>│ Feature Extractor │───>│ Policy net│───>│ Select │
  │  text    │    │  (10 statistics)  │    │   (MLP)   │    │ action │
  └─────────┘    └──────────────────┘    └───────────┘    └───┬────┘
                                                              │
@@ -49,7 +49,7 @@ MACABEU is an RL-based **adaptive defense selector** that dynamically chooses wh
 ### Formulation
 - **Contextual bandit** (1-step MDP, gamma=0): choose defense -> observe result
 - **Reward**: +1.0 if correct after defense, -1.0 if wrong; small cost for expensive defenses
-- **Q-Network**: `Linear(10,64) -> ReLU -> Linear(64,32) -> ReLU -> Linear(32,8)`
+- **Policy network**: `Linear(10,64) -> ReLU -> Linear(64,32) -> ReLU -> Linear(32,8)`
 - **Two modes**: Offline (frozen policy from pre-trained data) and Online (learns during attack)
 
 ---
@@ -139,13 +139,13 @@ Two evaluation modes per configuration:
 | File | Description |
 |------|-------------|
 | `agent/features.py` | TextFeatureExtractor (10 statistical features) |
-| `agent/q_network.py` | DefenseQNetwork MLP + DefensePolicy (epsilon-greedy) |
+| `agent/policy_network.py` | DefensePolicyNetwork MLP + DefensePolicy (epsilon-greedy) |
 | `agent/replay_buffer.py` | Experience replay buffer |
 | `agent/defense_env.py` | DefenseEnvironment (evaluates all 8 defenses) |
 | `agent/defense_selector.py` | RLDefenseSelector (offline, frozen policy) |
 | `agent/online_selector.py` | OnlineRLDefenseSelector (learns during attack) |
 | `runs/generate_defense_data.py` | Generate NPZ training data with real attackers |
-| `runs/train_defense_agent.py` | Train Q-network offline |
+| `runs/train_defense_agent.py` | Train the policy network offline |
 | `runs/eval_defense_agent.py` | Evaluate offline policy |
 | `runs/eval_online.py` | Evaluate online learning |
 | `scripts/run_all_tasks.sh` | **New** - Full pipeline for all 4 tasks |

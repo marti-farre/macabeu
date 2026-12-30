@@ -28,14 +28,14 @@ PSO, a *Mixed* unknown attacker, and XARELLO), with three seeds:
 ## Architecture
 
 ```
- input text ──> feature extractor (10 statistics) ──> Q-network (MLP) ──> action ──> defence ──> victim ──> decision
+ input text ──> feature extractor (10 statistics) ──> policy network (MLP) ──> action ──> defence ──> victim ──> decision
 ```
 
 - **State**: `text_length`, `word_count`, `avg_word_length`, `oov_ratio`, `non_ascii_ratio`, `uppercase_ratio`,
   `punctuation_ratio`, `digit_ratio`, `repeated_char_ratio`, `char_entropy`.
 - **Actions** (8): `none`, `spellcheck`, `unicode`, `majority_vote@3`, `majority_vote@7`, `discretize`,
   `spellcheck_mv@3`, `char_noise@0.10`.
-- **Q-network**: `Linear(10,64) → ReLU → Linear(64,32) → ReLU → Linear(32,8)` (~3k parameters), contextual bandit (γ = 0).
+- **Policy network**: `Linear(10,64) → ReLU → Linear(64,32) → ReLU → Linear(32,8)` (~3k parameters), contextual bandit (γ = 0).
 - **Reward**: +1 if the decision on the defended text matches the label, −1 otherwise, minus a cost
   (0.10 for `majority_vote@7`, 0.05 for `majority_vote@3` and `spellcheck_mv@3`, 0 otherwise).
 
@@ -108,7 +108,7 @@ each script to its table. In short:
 
 ```
 macabeu/
-├── agent/        # features, Q-network, replay buffer, offline and online selectors, checkpointing
+├── agent/        # features, policy network, replay buffer, offline and online selectors, checkpointing
 ├── runs/         # data generation, training, offline/online evaluation, clean accuracy, feature importance
 ├── scripts/      # SLURM scripts of earlier versions
 ├── models_train/ # offline policies used in the paper

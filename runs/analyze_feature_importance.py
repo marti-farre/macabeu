@@ -39,7 +39,7 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 
 from agent.features import TextFeatureExtractor
-from agent.q_network import DefensePolicy
+from agent.policy_network import DefensePolicy
 from agent.defense_env import DEFAULT_ACTION_SPACE, get_action_names
 from utils.data_mappings import dataset_mapping, dataset_mapping_pairs
 
@@ -89,7 +89,7 @@ def actions_for_features(policy: DefensePolicy, features: np.ndarray) -> np.ndar
     """Batch-argmax the Q-net. features: (N, n_features). Returns (N,) int actions."""
     with torch.no_grad():
         feat_t = torch.tensor(features, dtype=torch.float32).to(policy.device)
-        q = policy.q_net(feat_t)
+        q = policy.net(feat_t)
         return q.argmax(dim=1).cpu().numpy()
 
 
