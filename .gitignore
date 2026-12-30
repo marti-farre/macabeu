@@ -30,3 +30,5 @@ venv/
 # ACL 2027 work
 checkpoints/
 *.pre_v2
+*.bak
+*.pre_train
